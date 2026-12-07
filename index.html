@@ -35,12 +35,12 @@
         import React, { useState, useEffect, useRef } from 'react';
         import { createRoot } from 'react-dom/client';
         import { initializeApp } from 'firebase/app';
-        import { getFirestore, collection, doc, setDoc, onSnapshot, deleteDoc, addDoc } from 'firebase/firestore';
+        import { getFirestore, collection, doc, setDoc, onSnapshot, deleteDoc, addDoc, writeBatch } from 'firebase/firestore';
         import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
         import { 
           Users, PlusCircle, Armchair, Edit2, Trash2, Layout, Search, 
           Download, Wallet2, Camera, ArrowUpRight, ArrowDownLeft, 
-          Calendar, FileSpreadsheet, AlertTriangle
+          Calendar, FileSpreadsheet, AlertTriangle, ArrowLeftRight, CheckCircle2, X
         } from 'lucide-react';
 
         // Deteksi jika dibuka langsung dari direktori lokal (tanpa web server)
@@ -72,6 +72,25 @@
             alert(`Sistem gagal membaca konfigurasi Firebase. Pesan Sistem: ${error.message}`);
         }
 
+        // Efek Suara Beep/Tiit untuk Konfirmasi Interaksi
+        const playBeep = () => {
+          try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(880, ctx.currentTime);
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.12);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.12);
+          } catch (e) {}
+        };
+
         const NULogoOfficial = ({ className }) => (
           <img src="https://upload.wikimedia.org/wikipedia/commons/thumb/5/51/Nahdlatul_Ulama_Logo.svg/960px-Nahdlatul_Ulama_Logo.svg.png" alt="Logo NU" className={className} style={{ objectFit: 'contain' }} />
         );
@@ -87,6 +106,16 @@
           const [isDownloading, setIsDownloading] = useState(false);
           const [deleteTarget, setDeleteTarget] = useState(null); 
           
+          // State khusus fitur SWAP SEATS
+          const [swapMode, setSwapMode] = useState('tukar'); // 'tukar' (2 jamaah) | 'pindah' (ke kursi kosong)
+          const [swapSourceId, setSwapSourceId] = useState('');
+          const [swapTargetId, setSwapTargetId] = useState('');
+          const [swapSourceSearch, setSwapSourceSearch] = useState('');
+          const [swapTargetSearch, setSwapTargetSearch] = useState('');
+          const [targetEmptyBus, setTargetEmptyBus] = useState('Bus 1');
+          const [targetEmptySeat, setTargetEmptySeat] = useState('');
+          const [isSwapping, setIsSwapping] = useState(false);
+
           const initialForm = { nama: '', alamat: 'PEJOGOL', bus: 'Bus 1', kursi: '', statusPembayaran: 'Lunas', jumlahBayar: 0, riwayatAngsuran: [] };
           const [formData, setFormData] = useState(initialForm);
           const [kasForm, setKasForm] = useState({ uraian: '', tipe: 'Masuk', nominal: 0 });
@@ -153,14 +182,144 @@
             (a, b) => a.bus.localeCompare(b.bus) || Number(a.kursi) - Number(b.kursi)
           );
 
-          const filteredRegistrations = sortedRegistrations
-            .map((reg, index) => ({ ...reg, noUrut: index + 1 }))
-            .filter(r =>
-              (r.nama || '').includes(searchTerm.toUpperCase()) ||
-              (r.kursi || '').includes(searchTerm) ||
-              (r.bus || '').toUpperCase().includes(searchTerm.toUpperCase()) ||
-              String(r.noUrut) === searchTerm.trim()
+          const numberedRegistrations = sortedRegistrations.map((reg, index) => ({
+            ...reg,
+            noUrut: index + 1
+          }));
+
+          const matchesSwapQuery = (reg, query) => {
+            const q = query.trim().toUpperCase();
+            if (!q) return true;
+            return (
+              (reg.nama || '').toUpperCase().includes(q) ||
+              (reg.bus || '').toUpperCase().includes(q) ||
+              String(reg.kursi || '').includes(q) ||
+              String(reg.noUrut) === q
             );
+          };
+
+          const filteredSwapSourceList = numberedRegistrations.filter(reg =>
+            matchesSwapQuery(reg, swapSourceSearch)
+          );
+
+          const filteredSwapTargetList = numberedRegistrations.filter(reg =>
+            reg.id !== swapSourceId && matchesSwapQuery(reg, swapTargetSearch)
+          );
+
+          const filteredRegistrations = numberedRegistrations.filter(r =>
+            (r.nama || '').includes(searchTerm.toUpperCase()) ||
+            (r.kursi || '').includes(searchTerm) ||
+            (r.bus || '').toUpperCase().includes(searchTerm.toUpperCase()) ||
+            String(r.noUrut) === searchTerm.trim()
+          );
+
+          // Daftar kursi kosong berdasarkan armada yang dipilih pada tab SWAP SEATS (mode pindah)
+          const getAvailableSeatsForBus = (busName) => {
+            const maxSeats = busName === 'Mobil' ? 11 : 50;
+            const occupied = new Set(
+              registrations.filter(r => r.bus === busName).map(r => Number(r.kursi))
+            );
+            const available = [];
+            for (let i = 1; i <= maxSeats; i++) {
+              if (!occupied.has(i)) available.push(i);
+            }
+            return available;
+          };
+
+          const handleExecuteSwap = async () => {
+            if (!user || !db) {
+              alert("⚠️ KONEKSI GAGAL: Aplikasi belum terhubung ke database Firebase.");
+              return;
+            }
+            if (!swapSourceId) {
+              alert("⚠️ Silakan pilih Jamaah Pertama terlebih dahulu!");
+              return;
+            }
+
+            const personA = registrations.find(r => r.id === swapSourceId);
+            if (!personA) return;
+
+            if (swapMode === 'tukar') {
+              if (!swapTargetId) {
+                alert("⚠️ Silakan pilih Jamaah Kedua yang akan diajak bertukar kursi!");
+                return;
+              }
+              if (swapSourceId === swapTargetId) {
+                alert("⚠️ Anda memilih jamaah yang sama! Pilih jamaah lain untuk bertukar kursi.");
+                return;
+              }
+
+              const personB = registrations.find(r => r.id === swapTargetId);
+              if (!personB) return;
+
+              setIsSwapping(true);
+              try {
+                const batch = writeBatch(db);
+                const refA = doc(db, 'artifacts', appId, 'public', 'data', 'registrations', personA.id);
+                const refB = doc(db, 'artifacts', appId, 'public', 'data', 'registrations', personB.id);
+
+                batch.update(refA, {
+                  bus: personB.bus,
+                  kursi: personB.kursi,
+                  updatedAt: new Date().toISOString()
+                });
+                batch.update(refB, {
+                  bus: personA.bus,
+                  kursi: personA.kursi,
+                  updatedAt: new Date().toISOString()
+                });
+
+                await batch.commit();
+                playBeep();
+                alert(`✅ BERHASIL TUKAR KURSI!\n\n• ${personA.nama} pindah ke ${personB.bus} (Kursi ${personB.kursi})\n• ${personB.nama} pindah ke ${personA.bus} (Kursi ${personA.kursi})`);
+                setSwapSourceId('');
+                setSwapTargetId('');
+                setSwapSourceSearch('');
+                setSwapTargetSearch('');
+              } catch (err) {
+                console.error(err);
+                alert(`❌ GAGAL MENUKAR KURSI! Pesan sistem: ${err.message}`);
+              } finally {
+                setIsSwapping(false);
+              }
+            } else {
+              // Mode pindah ke kursi kosong
+              if (!targetEmptySeat) {
+                alert("⚠️ Silakan pilih nomor kursi tujuan yang masih kosong!");
+                return;
+              }
+
+              // Validasi ulang apakah kursi masih kosong
+              const conflict = registrations.find(
+                r => r.bus === targetEmptyBus && r.kursi === targetEmptySeat.toString()
+              );
+              if (conflict) {
+                alert(`⚠️ Kursi ${targetEmptySeat} di ${targetEmptyBus} baru saja terisi oleh ${conflict.nama}. Silakan pilih kursi lain.`);
+                return;
+              }
+
+              setIsSwapping(true);
+              try {
+                const refA = doc(db, 'artifacts', appId, 'public', 'data', 'registrations', personA.id);
+                await setDoc(refA, {
+                  ...personA,
+                  bus: targetEmptyBus,
+                  kursi: targetEmptySeat.toString(),
+                  updatedAt: new Date().toISOString()
+                });
+                playBeep();
+                alert(`✅ BERHASIL PINDAH KURSI!\n\n${personA.nama} dipindahkan dari ${personA.bus} (Kursi ${personA.kursi}) ke ${targetEmptyBus} (Kursi ${targetEmptySeat}).`);
+                setSwapSourceId('');
+                setTargetEmptySeat('');
+                setSwapSourceSearch('');
+              } catch (err) {
+                console.error(err);
+                alert(`❌ GAGAL MEMINDAHKAN KURSI! Pesan sistem: ${err.message}`);
+              } finally {
+                setIsSwapping(false);
+              }
+            }
+          };
 
           const exportToCSV = () => {
             const headers = ["No. Urut", "No Kursi", "Armada", "Nama Jamaah", "Alamat", "Status Bayar", "Jumlah Bayar", "Tanggal Daftar"];
@@ -214,6 +373,7 @@
               await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'registrations', docId), { 
                 ...updatedPayload, updatedAt: new Date().toISOString() 
               });
+              playBeep();
               alert("✅ Data jamaah berhasil disimpan!");
               setEditingId(null); setFormData(initialForm); setInputAngsuran(0); setActiveTab('admin');
             } catch (err) { 
@@ -236,6 +396,7 @@
               await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'kas'), {
                 ...kasForm, createdAt: new Date().toISOString()
               });
+              playBeep();
               alert("✅ Transaksi kas berhasil dicatat!");
               setKasForm({ uraian: '', tipe: 'Masuk', nominal: 0 });
             } catch (err) { 
@@ -249,6 +410,7 @@
             try {
               const collectionName = deleteTarget.type === 'jamaah' ? 'registrations' : 'kas';
               await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', collectionName, deleteTarget.id));
+              playBeep();
               alert("✅ Data berhasil dihapus.");
               setDeleteTarget(null);
             } catch (err) { 
@@ -275,6 +437,7 @@
               const link = document.createElement('a');
               link.href = image; link.download = `Denah-${viewBus}.png`;
               document.body.appendChild(link); link.click(); document.body.removeChild(link);
+              playBeep();
             } catch (err) { console.error(err); alert("Gagal mengunduh gambar denah."); } finally { setIsDownloading(false); }
           };
 
@@ -289,6 +452,7 @@
                   onClick={() => {
                     if (!isInteractive) return;
                     if (occupiedBy && !isBeingEdited) { alert("Nomor kursi ini sudah diisi!"); return; }
+                    playBeep();
                     setFormData(prev => ({ ...prev, kursi: num.toString() }));
                   }}
                   className={`relative rounded-xl transition-all flex flex-col items-center justify-start w-20 h-24 sm:w-24 sm:h-28 p-1 border-2 ${
@@ -418,6 +582,10 @@
             );
           };
 
+          const selectedPersonA = registrations.find(r => r.id === swapSourceId);
+          const selectedPersonB = registrations.find(r => r.id === swapTargetId);
+          const availableSeatsTargetBus = getAvailableSeatsForBus(targetEmptyBus);
+
           return (
             <div className="min-h-screen bg-slate-50 pb-24 font-['Plus_Jakarta_Sans']">
               {deleteTarget && (
@@ -440,9 +608,22 @@
                 <div className="text-right"><p className="text-[8px] font-black text-green-300 uppercase opacity-70">Saldo Akhir</p><p className="text-sm font-black italic">Rp {saldoAkhir.toLocaleString()}</p></div>
               </header>
 
-              <nav className="fixed bottom-4 left-4 right-4 bg-white/90 backdrop-blur-md border border-slate-200 z-[100] p-1.5 flex justify-around items-center shadow-2xl rounded-[32px]">
-                {[ {id: 'denah', icon: Layout, label: 'Denah'}, {id: 'registration', icon: PlusCircle, label: 'Input'}, {id: 'admin', icon: Users, label: 'Jamaah'}, {id: 'kas', icon: Wallet2, label: 'Buku Kas'} ].map(tab => (
-                  <button key={tab.id} onClick={() => setActiveTab(tab.id)} className={`flex flex-col items-center gap-1 py-2 px-4 rounded-2xl transition-all ${activeTab === tab.id ? 'bg-green-100 text-green-800' : 'text-slate-400'}`}><tab.icon size={20} /><span className="text-[8px] font-black uppercase">{tab.label}</span></button>
+              <nav className="fixed bottom-4 left-3 right-3 bg-white/95 backdrop-blur-md border border-slate-200 z-[100] p-1.5 flex justify-around items-center shadow-2xl rounded-[32px]">
+                {[ 
+                  {id: 'denah', icon: Layout, label: 'Denah'}, 
+                  {id: 'registration', icon: PlusCircle, label: 'Input'}, 
+                  {id: 'swap', icon: ArrowLeftRight, label: 'Swap Seats'},
+                  {id: 'admin', icon: Users, label: 'Jamaah'}, 
+                  {id: 'kas', icon: Wallet2, label: 'Buku Kas'} 
+                ].map(tab => (
+                  <button 
+                    key={tab.id} 
+                    onClick={() => { playBeep(); setActiveTab(tab.id); }} 
+                    className={`flex flex-col items-center gap-1 py-2 px-2.5 sm:px-4 rounded-2xl transition-all ${activeTab === tab.id ? 'bg-green-100 text-green-800' : 'text-slate-400'}`}
+                  >
+                    <tab.icon size={19} />
+                    <span className="text-[7.5px] sm:text-[8px] font-black uppercase whitespace-nowrap">{tab.label}</span>
+                  </button>
                 ))}
               </nav>
 
@@ -454,7 +635,7 @@
                           <h2 className="text-[11px] font-black text-slate-800 uppercase flex items-center gap-2"><Camera size={16} className="text-green-600" /> Layout Kursi</h2>
                           <div className="flex bg-slate-100 p-1 rounded-2xl border border-slate-200 w-full sm:w-auto overflow-x-auto">
                             {['Bus 1', 'Bus 2', 'Bus 3', 'Mobil'].map(b => (
-                              <button key={b} onClick={() => setViewBus(b)} className={`flex-1 sm:flex-none px-4 py-2 rounded-xl text-[9px] font-black transition-all whitespace-nowrap ${viewBus === b ? 'bg-white text-green-700 shadow-sm border border-slate-200' : 'text-slate-400'}`}>{b}</button>
+                              <button key={b} onClick={() => { playBeep(); setViewBus(b); }} className={`flex-1 sm:flex-none px-4 py-2 rounded-xl text-[9px] font-black transition-all whitespace-nowrap ${viewBus === b ? 'bg-white text-green-700 shadow-sm border border-slate-200' : 'text-slate-400'}`}>{b}</button>
                             ))}
                           </div>
                         </div>
@@ -491,6 +672,206 @@
                     <div className="text-center pb-20">
                         <p className="text-[11px] font-black text-green-600 uppercase mb-4 tracking-tighter bg-green-50 p-3 rounded-2xl inline-block shadow-sm">↓ KETUK NOMOR KURSI DI BAWAH UNTUK MEMILIH ↓</p>
                         <div className="w-full overflow-x-auto pb-4"><div className="inline-block">{renderBusLayout(formData.bus, true)}</div></div>
+                    </div>
+                  </div>
+                )}
+
+                {activeTab === 'swap' && (
+                  <div className="max-w-2xl mx-auto space-y-6">
+                    <div className="bg-white rounded-[32px] border border-slate-200 shadow-sm overflow-hidden">
+                      <div className="p-5 bg-slate-50 border-b flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <ArrowLeftRight size={16} className="text-green-700" />
+                          <span className="font-black text-[11px] uppercase text-slate-700">Swap Seats (Tukar / Pindah Kursi)</span>
+                        </div>
+                        <span className="text-[8px] font-black bg-green-100 text-green-800 px-2.5 py-1 rounded-full uppercase">Lintas Armada</span>
+                      </div>
+
+                      <div className="p-6 space-y-5">
+                        {/* Pilihan Mode */}
+                        <div className="flex gap-2 p-1.5 bg-slate-100 rounded-2xl">
+                          <button
+                            type="button"
+                            onClick={() => { playBeep(); setSwapMode('tukar'); setSwapTargetId(''); setSwapTargetSearch(''); }}
+                            className={`flex-1 py-3 px-2 rounded-xl text-[9px] font-black uppercase transition-all ${swapMode === 'tukar' ? 'bg-white text-green-800 shadow-sm' : 'text-slate-400'}`}
+                          >
+                            Tukar 2 Jamaah
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { playBeep(); setSwapMode('pindah'); setTargetEmptySeat(''); }}
+                            className={`flex-1 py-3 px-2 rounded-xl text-[9px] font-black uppercase transition-all ${swapMode === 'pindah' ? 'bg-white text-green-800 shadow-sm' : 'text-slate-400'}`}
+                          >
+                            Pindah ke Kursi Kosong
+                          </button>
+                        </div>
+
+                        {/* Pilih Jamaah Pertama + Pencarian Langsung */}
+                        <div className="space-y-2">
+                          <label className="text-[9px] font-black text-slate-400 uppercase ml-2 block">
+                            1. Pilih Jamaah yang Akan Dipindah
+                          </label>
+                          <div className="relative flex items-center bg-white px-3.5 py-2.5 rounded-2xl border-2 border-slate-200 focus-within:border-green-500 transition-all">
+                            <Search size={15} className="text-slate-400 mr-2.5 shrink-0" />
+                            <input
+                              type="text"
+                              value={swapSourceSearch}
+                              onChange={e => setSwapSourceSearch(e.target.value)}
+                              placeholder="Ketik nama, no. kursi, atau armada untuk mencari..."
+                              className="bg-transparent font-bold text-xs text-slate-800 outline-none w-full"
+                            />
+                            {swapSourceSearch && (
+                              <button
+                                type="button"
+                                onClick={() => setSwapSourceSearch('')}
+                                className="p-1 text-slate-400 hover:text-slate-700"
+                                title="Hapus pencarian"
+                              >
+                                <X size={14} />
+                              </button>
+                            )}
+                          </div>
+                          <select
+                            value={swapSourceId}
+                            onChange={e => {
+                              playBeep();
+                              const nextId = e.target.value;
+                              setSwapSourceId(nextId);
+                              if (nextId === swapTargetId) setSwapTargetId('');
+                            }}
+                            className="w-full p-4 rounded-2xl bg-slate-50 border-2 border-slate-100 font-black text-xs text-slate-800 outline-none focus:border-green-500"
+                          >
+                            <option value="">
+                              {filteredSwapSourceList.length === 0
+                                ? '-- TIDAK ADA JAMAAH YANG COCOK --'
+                                : `-- PILIH JAMAAH PERTAMA (${filteredSwapSourceList.length} DATA) --`}
+                            </option>
+                            {filteredSwapSourceList.map((reg) => (
+                              <option key={reg.id} value={reg.id}>
+                                #{reg.noUrut} • {reg.nama} ({reg.bus} - Kursi {reg.kursi})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {swapMode === 'tukar' ? (
+                          <div className="space-y-2">
+                            <label className="text-[9px] font-black text-slate-400 uppercase ml-2 block">
+                              2. Tukar Posisi Dengan Jamaah
+                            </label>
+                            <div className="relative flex items-center bg-white px-3.5 py-2.5 rounded-2xl border-2 border-slate-200 focus-within:border-green-500 transition-all">
+                              <Search size={15} className="text-slate-400 mr-2.5 shrink-0" />
+                              <input
+                                type="text"
+                                value={swapTargetSearch}
+                                onChange={e => setSwapTargetSearch(e.target.value)}
+                                placeholder="Ketik nama, no. kursi, atau armada tujuan tukar..."
+                                className="bg-transparent font-bold text-xs text-slate-800 outline-none w-full"
+                              />
+                              {swapTargetSearch && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSwapTargetSearch('')}
+                                  className="p-1 text-slate-400 hover:text-slate-700"
+                                  title="Hapus pencarian"
+                                >
+                                  <X size={14} />
+                                </button>
+                              )}
+                            </div>
+                            <select
+                              value={swapTargetId}
+                              onChange={e => { playBeep(); setSwapTargetId(e.target.value); }}
+                              className="w-full p-4 rounded-2xl bg-slate-50 border-2 border-slate-100 font-black text-xs text-slate-800 outline-none focus:border-green-500"
+                            >
+                              <option value="">
+                                {filteredSwapTargetList.length === 0
+                                  ? '-- TIDAK ADA JAMAAH TUJUAN YANG COCOK --'
+                                  : `-- PILIH JAMAAH KEDUA (${filteredSwapTargetList.length} DATA) --`}
+                              </option>
+                              {filteredSwapTargetList.map((reg) => (
+                                <option key={reg.id} value={reg.id}>
+                                  #{reg.noUrut} • {reg.nama} ({reg.bus} - Kursi {reg.kursi})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div className="space-y-1.5">
+                              <label className="text-[9px] font-black text-slate-400 uppercase ml-2">
+                                2. Armada Tujuan
+                              </label>
+                              <select
+                                value={targetEmptyBus}
+                                onChange={e => { playBeep(); setTargetEmptyBus(e.target.value); setTargetEmptySeat(''); }}
+                                className="w-full p-4 rounded-2xl bg-slate-50 border-2 border-slate-100 font-black text-xs text-slate-800 outline-none focus:border-green-500"
+                              >
+                                <option value="Bus 1">Bus 1</option>
+                                <option value="Bus 2">Bus 2</option>
+                                <option value="Bus 3">Bus 3</option>
+                                <option value="Mobil">Mobil (11 Jok)</option>
+                              </select>
+                            </div>
+                            <div className="space-y-1.5">
+                              <label className="text-[9px] font-black text-slate-400 uppercase ml-2">
+                                3. Kursi Kosong Tersedia ({availableSeatsTargetBus.length})
+                              </label>
+                              <select
+                                value={targetEmptySeat}
+                                onChange={e => { playBeep(); setTargetEmptySeat(e.target.value); }}
+                                className="w-full p-4 rounded-2xl bg-slate-50 border-2 border-slate-100 font-black text-xs text-slate-800 outline-none focus:border-green-500"
+                              >
+                                <option value="">-- PILIH NOMOR KURSI --</option>
+                                {availableSeatsTargetBus.map(num => (
+                                  <option key={num} value={num}>
+                                    Kursi Nomor {num}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Pratinjau Perubahan */}
+                        {selectedPersonA && (swapMode === 'tukar' ? selectedPersonB : targetEmptySeat) && (
+                          <div className="p-4 rounded-2xl bg-green-50 border-2 border-green-200 space-y-3">
+                            <p className="text-[9px] font-black text-green-800 uppercase tracking-wider flex items-center gap-1.5">
+                              <CheckCircle2 size={14} /> Pratinjau Perpindahan Kursi
+                            </p>
+                            {swapMode === 'tukar' && selectedPersonB ? (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[10px]">
+                                <div className="bg-white p-3 rounded-xl border border-green-100">
+                                  <p className="font-black text-slate-800 uppercase">{selectedPersonA.nama}</p>
+                                  <p className="text-slate-400 font-bold text-[9px]">Semula: {selectedPersonA.bus} • Kursi {selectedPersonA.kursi}</p>
+                                  <p className="text-green-700 font-black text-[9px] mt-1">Menjadi: {selectedPersonB.bus} • Kursi {selectedPersonB.kursi}</p>
+                                </div>
+                                <div className="bg-white p-3 rounded-xl border border-green-100">
+                                  <p className="font-black text-slate-800 uppercase">{selectedPersonB.nama}</p>
+                                  <p className="text-slate-400 font-bold text-[9px]">Semula: {selectedPersonB.bus} • Kursi {selectedPersonB.kursi}</p>
+                                  <p className="text-green-700 font-black text-[9px] mt-1">Menjadi: {selectedPersonA.bus} • Kursi {selectedPersonA.kursi}</p>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="bg-white p-3 rounded-xl border border-green-100 text-[10px]">
+                                <p className="font-black text-slate-800 uppercase">{selectedPersonA.nama}</p>
+                                <p className="text-slate-400 font-bold text-[9px]">Semula: {selectedPersonA.bus} • Kursi {selectedPersonA.kursi}</p>
+                                <p className="text-green-700 font-black text-[9px] mt-1">Menjadi: {targetEmptyBus} • Kursi {targetEmptySeat}</p>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={handleExecuteSwap}
+                          disabled={isSwapping}
+                          className="w-full bg-green-900 disabled:bg-slate-400 text-white font-black py-5 rounded-[24px] shadow-xl uppercase text-[11px] tracking-widest active:scale-95 transition-all flex items-center justify-center gap-2"
+                        >
+                          <ArrowLeftRight size={16} />
+                          {isSwapping ? 'MEMPROSES PERPINDAHAN...' : swapMode === 'tukar' ? 'Konfirmasi Tukar Kursi' : 'Konfirmasi Pindah Kursi'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -534,6 +915,13 @@
                                               </td>
                                               <td className="px-6 py-4">
                                                 <div className="flex gap-2 justify-center">
+                                                  <button 
+                                                    title="Tukar / Pindah Kursi"
+                                                    onClick={() => { playBeep(); setSwapSourceId(reg.id); setSwapMode('tukar'); setActiveTab('swap'); }} 
+                                                    className="p-2 bg-green-50 text-green-700 rounded-lg"
+                                                  >
+                                                    <ArrowLeftRight size={12}/>
+                                                  </button>
                                                   <button onClick={() => {setFormData(reg); setEditingId(reg.id); setActiveTab('registration');}} className="p-2 bg-blue-50 text-blue-600 rounded-lg"><Edit2 size={12}/></button>
                                                   <button onClick={() => setDeleteTarget({id: reg.id, nama: reg.nama, type: 'jamaah'})} className="p-2 bg-red-50 text-red-600 rounded-lg"><Trash2 size={12}/></button>
                                                 </div>
